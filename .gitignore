@@ -1,0 +1,20 @@
+# Ignore huge source directories
+linux-*/
+busybox-*/
+
+# Ignore downloaded tarballs
+*.tar.gz
+*.tar.xz
+*.tar.bz2
+
+# Ignore build artifacts
+initramfs.cpio.gz
+rootfs/
+# (Note: In a real repo, you'd script the rootfs creation, 
+# but for now, you might want to remove 'rootfs/' from here 
+# if you want to commit your specific folder structure)
+
+# Keep your src and configs
+!src/
+!configs/
+!Makefile
