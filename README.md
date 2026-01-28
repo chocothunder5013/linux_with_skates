@@ -1,4 +1,4 @@
-# OSForNerds
+# LinuxWithSkates
 
 A minimal x86_64 Linux system built to explore kernel modularity and userspace bootstrapping. It features a custom-configured 1.5MB kernel and a C-based init process that boots to a shell in under 500ms.
 
