@@ -1,107 +1,130 @@
-# LinuxWithSkates
+# LinuxWithSkates Documentation
 
-A minimal x86_64 Linux system built to explore kernel modularity and userspace bootstrapping. It features a custom-configured 1.5MB kernel and a C-based init process that boots to a shell in under 500ms.
+## 1. Overview and Architecture
 
-This project focuses on identifying the minimum viable components required to boot a Linux system, handle POSIX system calls, and provide an interactive userspace.
+LinuxWithSkates is a Serverless/Function-as-a-Service (FaaS) execution engine. It isolates workloads in QEMU microVMs and keeps a background pool of warm VMs to avoid cold starts.
 
----
+It uses a split filesystem and a Go initialization binary (PID 1). Instead of loading a full OS into RAM, LinuxWithSkates boots from a tiny `initramfs` containing only the Go engine. The engine then mounts a read-only Ext4 BusyBox layer and a writable `tmpfs` RAM disk. User payloads run inside a `chroot` jail.
 
-## Technical Specifications
+**Request Lifecycle**
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant Orchestrator
+    participant VM_Pool
+    participant QEMU_Hypervisor
+    participant MicroVM as MicroVM (PID 1)
 
-* **Kernel:** Linux 6.12 (Mainline)
-* **Image Size:** 1.5 MB (XZ compressed)
-* **Boot Time:** 0.46s (Kernel load to shell prompt)
-* **Userspace:** BusyBox 1.36.1 (Static build)
-* **Memory Footprint:** < 16 MB
+    Note over Orchestrator, MicroVM: Background Pre-boot Process
+    Orchestrator->>QEMU_Hypervisor: Spawn QEMU process
+    MicroVM-->>Orchestrator: Serial Handshake: [VM_READY]
+    Orchestrator->>VM_Pool: Park VM in memory channel
 
----
-
-## Boot Architecture
-
-The system bypasses standard init daemons (systemd/SysVinit) in favor of a direct kernel-to-userspace handoff.
-
-1. **Loader:** QEMU/BIOS loads the compressed kernel image (`bzImage`).
-2. **Kernel Init:** Kernel initializes CPU, memory, and PCI bus, then mounts the Initramfs from RAM.
-3. **PID 1:** The kernel executes `/init` (compiled C binary).
-4. **Userspace Setup:** `/init` mounts `/proc` and `/sys` virtual filesystems, measures boot duration via `CLOCK_BOOTTIME`, and executes `/bin/sh`.
-
----
-
-## Configuration Strategy
-
-### Kernel (`linux-6.12.67`)
-
-Standard stripping strategies (`make defconfig`) resulted in a ~10MB image. This project uses an additive configuration approach via `make allnoconfig` (disabling all features) and enabling only the following dependencies:
-
-* **64-bit Support:** `CONFIG_64BIT`
-* **Binary Support:** `CONFIG_BINFMT_ELF`, `CONFIG_BINFMT_SCRIPT`
-* **Virtual Filesystems:** `CONFIG_PROC_FS`, `CONFIG_SYSFS`, `CONFIG_DEVTMPFS`
-* **Input/Output:** `CONFIG_TTY`, `CONFIG_SERIAL_8250` (Standard Serial Console)
-* **Ramdisk:** `CONFIG_BLK_DEV_INITRD`
-
-### Userspace (`busybox-1.36.1`)
-
-Compiled statically to remove dependency on `glibc` or dynamic linkers (`ld-linux`). Provides core utilities (`ls`, `cat`, `mount`, `sh`) required for system interaction.
-
----
-
-## Directory Structure
-
-```text
-.
-├── configs/
-│   ├── kernel.config      # Configuration for Linux 6.12 (1.5MB target)
-│   └── busybox.config     # Static configuration for BusyBox
-├── src/
-│   └── init.c             # Custom PID 1 process
-├── rootfs/                # Userspace filesystem root
-├── Makefile               # Build system for automation
-└── README.md
-
+    Note over Client, MicroVM: Execution Phase
+    Client->>Orchestrator: POST /execute {mode, command}
+    Orchestrator->>VM_Pool: Request warm VM
+    VM_Pool-->>Orchestrator: Lease VM
+    Orchestrator->>MicroVM: Inject payload via stdin
+    MicroVM-->>Orchestrator: Return stdout/stderr stream
+    Note over MicroVM: VM self-terminates via reboot syscall
+    Orchestrator-->>Client: HTTP 200 JSON Response
+    
+    Orchestrator--)QEMU_Hypervisor: Async: Boot new VM to replenish pool
 ```
 
----
+## 2. Directory Structure and Components
 
-## Usage
+| Component | Description |
+| --- | --- |
+| `Makefile` | Build process for BusyBox, the init engine, and filesystem packing. |
+| `configs/` | Build configurations for the Linux Kernel and BusyBox. |
+| `src/init.go` | The PID 1 engine. Handles OverlayFS mounting, networking, and `chroot` execution. |
+| `orchestrator/` | The API server that manages the VM pools and handles execution requests. |
+| `initramfs.cpio.gz` | The root filesystem containing only the compiled `init` binary. |
+| `base.img` | A 64MB read-only Ext4 filesystem with the compiled BusyBox binaries. |
+| `src/compliance_test.c` | A POSIX compliance test suite to validate the execution environment. |
 
-### Requirements
+## 3. Build Instructions
 
-* Linux host (x86_64)
-* Build tools: `gcc`, `make`, `cpio`, `bison`, `flex`, `bc`
-* Emulator: `qemu-system-x86_64`
+### Prerequisites
 
-### Build & Run
+You need the following installed on the host machine:
 
-1. **Clone the repository:**
+* Make
+* GCC / Build Essential
+* Go (1.26.5 or later)
+* QEMU (`qemu-system-x86_64`)
+* Source directories for `linux-6.12.67` and `busybox-1.36.1` extracted in the project root.
+
+### Compilation
+
+The `Makefile` manages the build pipeline. Run this in the project root:
+
 ```bash
-git clone https://github.com/yourusername/jetlang-os.git
-cd jetlang-os
-
+make all
 ```
 
+**Build Pipeline Breakdown:**
 
-2. **Compile and Package:**
-Builds the custom init binary and packs the `rootfs` into a `.cpio.gz` archive.
+* **`make build-busybox`**: Compiles BusyBox statically and installs it into a local `rootfs` directory.
+* **`make build-init`**: Compiles `src/init.go` as a static binary (`CGO_ENABLED=0`), so the microVM doesn't need dynamic libraries.
+* **`make pack`**: Creates the 64MB Ext4 `base.img` with BusyBox and generates the `initramfs.cpio.gz` containing the Go init binary.
+
+## 4. Running the Orchestrator
+
+To start the API server and initialize the VM pools, run the main application:
+
 ```bash
-make
-
+cd orchestrator
+go run main.go
 ```
 
+The server binds to port 8080. It will log standard output as it boots QEMU processes in the background and parks them in the `faas` and `enclave` pools.
 
-3. **Boot:**
-Launches QEMU with the custom kernel and initramfs.
-```bash
-make run
+## 5. API Reference
 
+### Execute Task
+
+Executes a command inside an isolated microVM.
+
+* **URL**: `/execute`
+* **Method**: `POST`
+* **Content-Type**: `application/json`
+
+**Request Parameters**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `mode` | String | Yes | Execution environment. Options: `faas` (networked) or `enclave` (air-gapped). |
+| `command` | String | Yes | The shell command or script to execute. |
+| `timeout` | Integer | No | Execution timeout in seconds (default is 5). |
+
+**Example Request**
+
+```json
+{
+    "mode": "faas",
+    "command": "ls -la /mnt/scratch/merged",
+    "timeout": 3
+}
 ```
 
+**Example Response**
 
-*Exit QEMU with `Ctrl+A` then `x`.*
+```json
+{
+    "output": "total 4\ndrwxr-xr-x 3 root root 4096 Aug 6 10:00 .\n",
+    "execution_time_ms": 42
+}
+```
 
----
+## 6. Testing and Validation
 
-## License
+The project includes a POSIX compliance suite (`src/compliance_test.c`) to test standard I/O, file manipulation, and process forking inside the OverlayFS `chroot` jail.
 
-* **Linux Kernel:** GPLv2
-* **BusyBox:** GPLv2
-* **Custom Code:** MIT
+To test the environment:
+
+1. Compile the test binary statically on the host.
+2. Put the binary inside the microVM (either by embedding it in the `base.img` or downloading it via the `faas` network interface).
+3. Send an API request to execute the binary. A successful run will output `[OK]` flags for all POSIX checks in the JSON response.

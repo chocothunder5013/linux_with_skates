@@ -1,20 +1,19 @@
-# Ignore huge source directories
+# Downloaded source trees
 linux-*/
 busybox-*/
 
-# Ignore downloaded tarballs
+# Downloaded archives
 *.tar.gz
 *.tar.xz
 *.tar.bz2
 
-# Ignore build artifacts
+# Generated build outputs
 initramfs.cpio.gz
 rootfs/
-# (Note: In a real repo, you'd script the rootfs creation, 
-# but for now, you might want to remove 'rootfs/' from here 
-# if you want to commit your specific folder structure)
+base.img
+init
 
-# Keep your src and configs
+# Tracked source directories and configuration
 !src/
 !configs/
 !Makefile

@@ -1,37 +1,48 @@
-# JetLang OS - Makefile
-
-# Paths
+# Build configuration and QEMU targets.
 KERNEL_DIR = linux-6.12.67
 BUSYBOX_DIR = busybox-1.36.1
 ROOTFS = rootfs
 SRC = src
 
-# Boot Settings (Update LPJ with your number!)
+# QEMU boot and kernel settings.
 QEMU_FLAGS = -kernel $(KERNEL_DIR)/arch/x86/boot/bzImage \
              -initrd initramfs.cpio.gz \
-             -nographic \
+             -display none \
+             -serial stdio \
+             -no-reboot \
              -append "console=ttyS0 rdinit=/init quiet tsc=reliable no_timer_check"
 
-.PHONY: all clean run build-init pack
+.PHONY: all clean run build-busybox build-init pack
 
-all: build-init pack run
+all: build-busybox build-init pack
 
-# 1. Compile the Init Process
+# Install BusyBox to rootfs.
+build-busybox:
+	@echo "Installing BusyBox..."
+	mkdir -p $(ROOTFS)
+	cp configs/busybox.config $(BUSYBOX_DIR)/.config
+	cd $(BUSYBOX_DIR) && make -j$$(nproc)
+	cd $(BUSYBOX_DIR) && make CONFIG_PREFIX=../$(ROOTFS) install
+
+# Compile the Go init binary.
 build-init:
-	@echo "Compiling init..."
-	gcc -static $(SRC)/init.c -o $(ROOTFS)/init
+	@echo "Compiling Go init engine..."
+	# Compile the Go binary statically so it runs without libraries.
+	cd $(SRC) && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ../init init.go
 
-# 2. Package the Filesystem
+# Pack the filesystems.
 pack:
-	@echo "Packing initramfs..."
-	cd $(ROOTFS) && find . | cpio -o -H newc | gzip > ../initramfs.cpio.gz
+	@echo "Creating base.img (Ext4 Read-Only OS layer)..."
+	# Create a 64MB empty image.
+	dd if=/dev/zero of=base.img bs=1M count=64
+	# Format as ext4 and copy the rootfs contents.
+	mkfs.ext4 -d $(ROOTFS) base.img
+	
+	@echo "Creating tiny initramfs (Go engine only)..."
+	# Create an initramfs containing the Go init binary.
+	echo "init" | cpio -o -H newc | gzip > initramfs.cpio.gz
 
-# 3. Boot QEMU
-run:
-	@echo "Booting JetLang OS..."
-	qemu-system-x86_64 $(QEMU_FLAGS)
-
-# Clean up artifacts (Be careful, this deletes the image!)
+# Clean build artifacts.
 clean:
-	rm -f initramfs.cpio.gz
-	rm -f $(ROOTFS)/init
+	rm -f initramfs.cpio.gz base.img init
+	rm -rf $(ROOTFS)/*
