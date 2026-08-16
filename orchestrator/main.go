@@ -14,34 +14,38 @@ import (
 	"time"
 )
 
-// WarmVM represents a pre-booted microVM waiting for a payload.
+// WarmVM encapsulates an active, pre-booted QEMU microVM process and its I/O streams.
 type WarmVM struct {
 	Cmd     *exec.Cmd
 	Stdin   io.WriteCloser
 	Scanner *bufio.Scanner
 }
 
+// TaskRequest defines the JSON payload schema for client execution requests.
 type TaskRequest struct {
 	Mode    string `json:"mode"`
 	Command string `json:"command"`
 	Timeout int    `json:"timeout,omitempty"`
 }
 
+// TaskResponse defines the JSON response schema containing execution results and metrics.
 type TaskResponse struct {
 	Output     string `json:"output"`
 	Error      string `json:"error,omitempty"`
 	ExecTimeMs int64  `json:"execution_time_ms"`
 }
 
-// faasPool and enclavePool store our pre-booted VMs.
+// faasPool holds pre-booted networked microVM instances for standard FaaS tasks.
+// enclavePool holds pre-booted air-gapped microVM instances for secure tasks.
 var faasPool = make(chan *WarmVM, 2)
 var enclavePool = make(chan *WarmVM, 2)
 
-// keepPoolFilled runs in the background to ensure we always have warm VMs ready.
+// keepPoolFilled manages background pre-booting of microVM instances to maintain pool depth.
 func keepPoolFilled(mode string, pool chan *WarmVM) {
 	for {
 		log.Printf("[POOL] Pre-booting a new %s VM in the background...", mode)
 		
+		// Configure base QEMU parameters for minimal resource overhead and console redirection.
 		qemuArgs := []string{
 			"-display", "none",
 			"-serial", "stdio",
@@ -53,6 +57,7 @@ func keepPoolFilled(mode string, pool chan *WarmVM) {
 			"-m", "128M",
 		}
 
+		// Configure network devices based on operational mode (networked vs air-gapped).
 		if mode == "faas" {
 			qemuArgs = append(qemuArgs, "-netdev", "user,id=n1", "-device", "virtio-net-pci,netdev=n1")
 		} else {
@@ -71,14 +76,14 @@ func keepPoolFilled(mode string, pool chan *WarmVM) {
 
 		scanner := bufio.NewScanner(stdout)
 		
-		// Wait for the OS to finish booting before adding it to the pool.
+		// Wait for PID 1 readiness token over serial stream before parking VM in pool.
 		for scanner.Scan() {
 			if strings.Contains(scanner.Text(), "[VM_READY]") {
 				break
 			}
 		}
 
-		// Park the booted VM in the channel.
+		// Deposit initialized VM instance into targeted channel pool.
 		pool <- &WarmVM{
 			Cmd:     cmd,
 			Stdin:   stdin,
@@ -88,6 +93,7 @@ func keepPoolFilled(mode string, pool chan *WarmVM) {
 	}
 }
 
+// executeHandler handles HTTP POST execution requests, dispatches payloads to warm VMs, and returns stdout.
 func executeHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
@@ -99,7 +105,7 @@ func executeHandler(w http.ResponseWriter, r *http.Request) {
 		timeoutSecs = req.Timeout 
 	}
 
-	// 1. Grab a pre-booted VM instantly instead of starting QEMU.
+	// Retrieve pre-booted microVM from requested pool.
 	var vm *WarmVM
 	if req.Mode == "faas" {
 		vm = <-faasPool
@@ -113,14 +119,14 @@ func executeHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSecs)*time.Second)
 	defer cancel()
 
-	// 2. Send the payload to the warm VM.
+	// Write shell command payload to VM standard input.
 	payload := fmt.Sprintf("%s 2>&1\nexit\n", req.Command)
 	vm.Stdin.Write([]byte(payload))
 
 	var outputBuf bytes.Buffer
 	done := make(chan struct{})
 
-	// 3. Read the output until the VM self-terminates.
+	// Asynchronously capture stdout until VM process terminates or reboots.
 	go func() {
 		for vm.Scanner.Scan() {
 			line := vm.Scanner.Text()
@@ -135,6 +141,7 @@ func executeHandler(w http.ResponseWriter, r *http.Request) {
 
 	var resp TaskResponse
 
+	// Await completion or enforce configured execution deadline.
 	select {
 	case <-done:
 		resp.Output = outputBuf.String()
@@ -149,8 +156,9 @@ func executeHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+// main initializes worker pools and starts the orchestrator HTTP server.
 func main() {
-	// Start the background pool workers
+	// Launch background goroutines to maintain warm VM pools.
 	go keepPoolFilled("faas", faasPool)
 	go keepPoolFilled("enclave", enclavePool)
 	http.HandleFunc("/execute", executeHandler)

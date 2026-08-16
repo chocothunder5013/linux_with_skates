@@ -4,10 +4,13 @@
 #include <sys/stat.h>
 #include <string.h>
 
+/* MicroVM POSIX compliance validation utility.
+ * Verifies essential kernel system calls inside the OverlayFS container environment.
+ */
 int main() {
     printf("Running POSIX Compliance Check...\n");
     
-    /* Verify file operations: open, read, write, lseek, and unlink. */
+    /* Validate file creation, writing, seeking, reading, and unlinking semantics. */
     int fd = open("testfile.txt", O_CREAT | O_RDWR, 0644);
     if (fd < 0) { 
         printf("[FAIL] File Open\n"); 
@@ -28,13 +31,13 @@ int main() {
         printf(" [FAIL] File I/O content mismatch\n");
     }
 
-    /* Verify process creation using fork and exit handling. */
+    /* Validate process duplication using fork syscall and child exit handling. */
     int pid = fork();
     if (pid == 0) {
-        /* Exit child process. */
+        /* Terminate child process immediately with zero exit status. */
         _exit(0);
     } else {
-        /* Print result from parent process. */
+        /* Report parent process execution confirmation and PID. */
         printf(" [OK] Process Forking (PID: %d)\n", getpid());
     }
 
